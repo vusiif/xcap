@@ -13,7 +13,7 @@ use windows::{
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
     },
     Win32::{
-        Foundation::HWND,
+        Foundation::{E_INVALIDARG, HWND},
         Graphics::{
             Direct3D11::{
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_TEXTURE2D_DESC, ID3D11Device,
@@ -26,6 +26,7 @@ use windows::{
             Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
             Graphics::Capture::IGraphicsCaptureItemInterop,
         },
+        UI::WindowsAndMessaging::{GW_OWNER, GetWindow},
     },
     core::Error as WindowsError,
     core::{IInspectable, Interface, Ref, factory},
@@ -194,6 +195,13 @@ pub(super) fn capture_monitor(
     }
 }
 
+fn should_fallback_to_gdi_for_owned_window(hwnd: HWND, error: &WindowsError) -> bool {
+    if error.code() != E_INVALIDARG {
+        return false;
+    }
+    unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| !owner.0.is_null())
+}
+
 pub(super) fn capture_window(
     hwnd: HWND,
     x: u32,
@@ -207,7 +215,18 @@ pub(super) fn capture_window(
     if let Some(item) = window_items.get(&key) {
         wgc_capture(item, x, y, width, height)
     } else {
-        let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd)? };
+        let item: GraphicsCaptureItem = match unsafe { interop.CreateForWindow(hwnd) } {
+            Ok(item) => item,
+            Err(error) if should_fallback_to_gdi_for_owned_window(hwnd, &error) => {
+                drop(window_items);
+                log::debug!(
+                    "WGC CreateForWindow returned E_INVALIDARG for owned window {:?}; falling back to GDI PrintWindow",
+                    hwnd
+                );
+                return super::gdi::capture_window(hwnd);
+            }
+            Err(error) => return Err(error.into()),
+        };
         window_items.insert(key, item.clone());
         wgc_capture(&item, x, y, width, height)
     }
